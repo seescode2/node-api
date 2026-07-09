@@ -1,0 +1,27 @@
+{
+  "name": "network-tools-api",
+  "version": "1.0.0",
+  "description": "Express API for common networking diagnostics such as ping, socket checks, traceroute, and DNS lookups.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  },
+  "keywords": [
+    "express",
+    "networking",
+    "ping",
+    "dns",
+    "traceroute"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "express": "^4.19.2"
+  },
+  "devDependencies": {
+    "supertest": "^7.0.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
