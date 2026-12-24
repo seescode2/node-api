@@ -1,0 +1,592 @@
+# Build a High-Performance MuleSoft OpenAPI Router Generator
+
+## 1. Objective
+
+Build a reusable, build-time code generator that replaces the routing functionality of MuleSoft's APIkit Router.
+
+APIkit Router performs two primary responsibilities:
+
+- Routing HTTP requests to the appropriate flows based on an API specification.
+- Validating incoming requests against the API specification.
+
+For this project, we are only interested in routing. Do not implement OpenAPI request validation.
+
+The goal is to create a lightweight, performant alternative to APIkit Router that can eventually be standardized and reused across many MuleSoft API projects within a large enterprise.
+
+## 2. Technical Constraints
+
+Follow these constraints strictly:
+
+- Use Node.js and native JavaScript.
+- Do not use any third-party npm packages.
+- Use only built-in Node.js modules.
+- The input specification must be an OpenAPI 3.0 or 3.1 JSON file.
+- Parse the specification using native JSON.parse().
+- Do not support RAML or YAML.
+- Do not use APIkit Router.
+- Do not use dynamic Flow References.
+- All target Flow References must be statically defined.
+- Business logic must reside in MuleSoft subflows.
+- OpenAPI parsing and code generation must happen at build time, not runtime.
+- Maintain a single HTTP entry flow.
+- Prioritize runtime performance, maintainability, and testability.
+
+## 3. Architecture
+
+Implement a hybrid routing architecture consisting of two stages.
+
+### Stage 1: Route Resolution
+
+Generate a DataWeave script that:
+
+- Reads the incoming HTTP method and request path from MuleSoft HTTP attributes.
+- Determines which OpenAPI operation matches the request.
+- Extracts URI parameters from parameterized paths.
+- Assigns a unique integer route ID to each operation.
+- Returns an object containing the route ID, URI parameters, and any routing error information.
+
+Store this object in a MuleSoft variable named `route`.
+
+For example:
+
+```json
+{
+  "id": 4,
+  "uriParams": {
+    "memberId": "12345"
+  },
+  "allowedMethods": []
+}
+```
+
+The DataWeave script must not modify the original request payload or HTTP attributes.
+
+### Stage 2: Route Dispatching
+
+Generate a MuleSoft subflow containing a single Choice Router.
+
+The Choice Router must use simple integer comparisons to determine which statically defined Flow Reference to execute.
+
+For example:
+
+```xml
+<choice doc:name="Dispatch Route">
+
+    <when expression="#[vars.route.id == 1]">
+        <flow-ref name="get-members"/>
+    </when>
+
+    <when expression="#[vars.route.id == 2]">
+        <flow-ref name="create-member"/>
+    </when>
+
+    <when expression="#[vars.route.id == 3]">
+        <flow-ref name="get-member"/>
+    </when>
+
+    <otherwise>
+        <raise-error type="ROUTER:INTERNAL_ERROR"/>
+    </otherwise>
+
+</choice>
+```
+
+Do not use nested Choice Routers for path resolution.
+
+Do not use dynamic Flow References such as:
+
+```xml
+<flow-ref name="#[vars.route.target]"/>
+```
+
+Dynamic Flow References are intentionally excluded because of performance and static analysis concerns.
+
+## 4. OpenAPI Parsing
+
+Create a Node.js module responsible for reading and parsing the OpenAPI specification.
+
+Extract the following information:
+
+- Resource paths.
+- Supported HTTP methods.
+- Operation IDs.
+- Path parameter names.
+- Static versus parameterized path segments.
+
+Use the OpenAPI `operationId` as the target MuleSoft subflow name.
+
+If an operation does not have an operationId, generate a deterministic name.
+
+Examples:
+
+| Method | Path | Generated fallback name |
+|---|---|---|
+| GET | /members | get-members |
+| POST | /members | post-members |
+| GET | /members/{memberId} | get-members-by-memberId |
+| GET | /members/{memberId}/claims | get-members-by-memberId-claims |
+
+Ignore OpenAPI properties unrelated to routing, including request body schemas, response schemas, security definitions, examples, and descriptions.
+
+Support the standard HTTP operation keys defined by OpenAPI.
+
+Reject unsupported path-level references with a descriptive build-time error rather than silently ignoring them.
+
+## 5. Routing Performance
+
+Optimize the generated DataWeave routing logic.
+
+Do not iterate through every API operation for every incoming request.
+
+### Static paths
+
+Generate a separate lookup structure for paths that do not contain URI parameters.
+
+For example:
+
+```dataweave
+var staticRoutes = {
+    "/members": {
+        GET: 1,
+        POST: 2
+    },
+    "/members/search": {
+        GET: 3
+    },
+    "/providers": {
+        GET: 4
+    }
+}
+```
+
+Resolve static paths through direct object lookup rather than regular expression matching or array filtering.
+
+Do not assume that DataWeave object lookup has guaranteed constant-time complexity without evidence.
+
+### Parameterized paths
+
+Generate a separate routing structure for parameterized paths.
+
+For example:
+
+```dataweave
+var parameterizedRoutes = [
+    {
+        path: "/members/{memberId}",
+        segments: ["members", "{memberId}"],
+        methods: {
+            GET: 5,
+            PUT: 6
+        }
+    }
+]
+```
+
+Only examine parameterized routes when no literal resource path matches.
+
+Further optimize parameterized route matching by investigating:
+
+- Grouping routes by path segment count.
+- Grouping routes by their first literal segment.
+- Precomputing path parameter positions.
+- Avoiding repeated string splitting.
+- Avoiding unnecessary regular expressions.
+- Avoiding intermediate object and array allocations.
+- Stopping route matching as soon as the appropriate resource is identified.
+
+Keep the implementation understandable. Do not introduce unnecessary complexity for unmeasured performance improvements.
+
+## 6. Routing Behavior
+
+Implement the following routing behavior.
+
+### Successful routing
+
+Return the correct route ID and extracted URI parameters.
+
+### Resource not found
+
+When no resource path matches, return route ID `-1`.
+
+The generated Choice Router must raise:
+
+```xml
+<raise-error type="ROUTER:NOT_FOUND"/>
+```
+
+The main flow must translate this into HTTP 404.
+
+### Method not allowed
+
+When a resource exists but does not support the requested HTTP method, return route ID `-2`.
+
+Include the allowed HTTP methods in the routing result.
+
+The generated Choice Router must raise:
+
+```xml
+<raise-error type="ROUTER:METHOD_NOT_ALLOWED"/>
+```
+
+The main flow must translate this into HTTP 405 and populate the HTTP Allow response header.
+
+### Route precedence
+
+Literal paths must take precedence over parameterized paths.
+
+For example, given:
+
+- GET /members/search
+- GET /members/{memberId}
+- PUT /members/{memberId}
+
+The following behavior is expected:
+
+| Request | Expected behavior |
+|---|---|
+| GET /members/search | Search members |
+| GET /members/123 | Retrieve member 123 |
+| PUT /members/123 | Update member 123 |
+| PUT /members/search | HTTP 405 |
+| GET /unknown | HTTP 404 |
+
+Do not fall through to a parameterized resource when a literal resource matches but does not support the HTTP method.
+
+Establish deterministic precedence rules for overlapping parameterized routes. Reject ambiguous routes at generation time when they cannot be safely resolved.
+
+## 7. Generated Artifacts
+
+The generator must produce two files:
+
+### generated-router.dwl
+
+Location:
+
+```text
+src/main/resources/router/generated-router.dwl
+```
+
+Contains:
+
+- Generated routing metadata.
+- Static route lookup structures.
+- Parameterized route lookup structures.
+- Route resolution logic.
+- URI parameter extraction.
+- Routing error information.
+
+### generated-router.xml
+
+Location:
+
+```text
+src/main/mule/generated-router.xml
+```
+
+Contains:
+
+- A subflow named `generated-api-router`.
+- A Transform Message component that executes the generated DataWeave script and populates `vars.route`.
+- A single Choice Router.
+- Static Flow References.
+- Routing error branches.
+
+Both files must contain a comment indicating that they are automatically generated and should not be manually edited.
+
+Generation must be deterministic. Running the generator multiple times against an unchanged specification must produce identical output.
+
+## 8. Project Structure
+
+Organize the repository approximately as follows:
+
+```text
+mule-router-generator/
+├── generator/
+│   ├── generate-router.js
+│   ├── openapi-parser.js
+│   ├── route-optimizer.js
+│   ├── dataweave-generator.js
+│   ├── xml-generator.js
+│   └── templates/
+│       ├── router-template.dwl
+│       └── router-template.xml
+├── tests/
+│   ├── openapi-parser.test.js
+│   ├── route-optimizer.test.js
+│   ├── dataweave-generator.test.js
+│   ├── xml-generator.test.js
+│   └── fixtures/
+├── examples/
+│   └── member-api/
+│       ├── pom.xml
+│       ├── mule-artifact.json
+│       └── src/
+│           ├── main/
+│           │   ├── mule/
+│           │   │   ├── main.xml
+│           │   │   ├── members.xml
+│           │   │   ├── providers.xml
+│           │   │   └── generated-router.xml
+│           │   └── resources/
+│           │       ├── api/
+│           │       │   └── openapi.json
+│           │       └── router/
+│           │           └── generated-router.dwl
+│           └── test/
+│               └── munit/
+├── benchmarks/
+├── docs/
+├── package.json
+└── README.md
+```
+
+The package.json must not declare any third-party dependencies or development dependencies.
+
+Use the native Node.js test runner and assertion library.
+
+## 9. Command-Line Interface
+
+Provide a simple command-line interface.
+
+Example:
+
+```bash
+node generator/generate-router.js \
+  --input examples/member-api/src/main/resources/api/openapi.json \
+  --output-dwl examples/member-api/src/main/resources/router/generated-router.dwl \
+  --output-xml examples/member-api/src/main/mule/generated-router.xml \
+  --base-path /api/v1
+```
+
+Implement argument parsing using native JavaScript.
+
+Support:
+
+- Input OpenAPI JSON file.
+- Output DataWeave file.
+- Output MuleSoft XML file.
+- Explicit base path.
+- Help command.
+- Descriptive error messages.
+- Nonzero exit codes for generation failures.
+
+Display a summary of generated routes, including HTTP method, path, route ID, and target subflow.
+
+## 10. Example MuleSoft Application
+
+Build a complete example MuleSoft application for a fictional health insurance company.
+
+Include the following endpoints:
+
+| Method | Path | Operation ID |
+|---|---|---|
+| GET | /members | get-members |
+| POST | /members | create-member |
+| GET | /members/search | search-members |
+| GET | /members/{memberId} | get-member |
+| PUT | /members/{memberId} | update-member |
+| DELETE | /members/{memberId} | delete-member |
+| GET | /members/{memberId}/claims | get-member-claims |
+| GET | /members/{memberId}/claims/{claimId} | get-member-claim |
+| GET | /providers | get-providers |
+| GET | /providers/{providerId} | get-provider |
+| GET | /health | health-check |
+
+Use simple mocked JSON responses.
+
+Do not connect to external databases, APIs, or cloud services.
+
+The application should have a single HTTP Listener that calls the generated router subflow.
+
+Each business operation must be implemented as a separate subflow.
+
+Demonstrate how business subflows access URI parameters through:
+
+```dataweave
+vars.route.uriParams.memberId
+```
+
+## 11. Edge Cases
+
+Implement and test the following scenarios:
+
+- Static paths competing with parameterized paths.
+- Multiple URI parameters in a path.
+- Nested resources.
+- Unsupported HTTP methods.
+- Unknown resources.
+- Missing operation IDs.
+- Duplicate operation IDs.
+- Invalid OpenAPI JSON.
+- Unsupported OpenAPI versions.
+- Missing paths object.
+- Empty paths object.
+- Duplicate or ambiguous path templates.
+- Invalid MuleSoft subflow names.
+- Base path handling.
+- Root resource paths.
+- Trailing slashes.
+- Repeated slashes.
+- URL-encoded URI parameters.
+- Query strings.
+- Case-sensitive resource paths.
+- HTTP HEAD and OPTIONS behavior.
+- Missing target subflows.
+- XML escaping.
+- DataWeave string escaping.
+
+Define and document the expected behavior for each scenario.
+
+Reject unsupported constructs explicitly rather than silently generating incorrect routing logic.
+
+## 12. Automated Testing
+
+Use the native Node.js test runner:
+
+```javascript
+const { test } = require("node:test");
+const assert = require("node:assert/strict");
+```
+
+Provide comprehensive unit tests for:
+
+- OpenAPI parsing.
+- Route ID assignment.
+- Operation ID handling.
+- Route precedence.
+- Ambiguous route detection.
+- Routing metadata generation.
+- XML generation.
+- DataWeave generation.
+- CLI argument parsing.
+- Deterministic generation.
+- Invalid input handling.
+
+Aim for 100% coverage of the JavaScript generator's routing and generation logic.
+
+Do not write superficial tests merely to increase coverage.
+
+Also provide MUnit tests for the example MuleSoft application covering:
+
+- Successful routing.
+- Correct target subflow execution.
+- URI parameter extraction.
+- HTTP 404 responses.
+- HTTP 405 responses.
+- HTTP Allow headers.
+- Literal path precedence.
+- Preservation of the original payload and HTTP attributes.
+
+Provide HTTP-level integration tests using native Node.js capabilities against a locally running MuleSoft application.
+
+Ensure that the tests verify actual generated routing behavior rather than relying exclusively on a separate JavaScript simulation of the DataWeave algorithm.
+
+## 13. Performance Benchmarking
+
+Create a reproducible performance benchmarking framework.
+
+Compare the following implementations where feasible:
+
+1. Standard APIkit Router.
+2. Generated nested Choice Routers with static Flow References.
+3. DataWeave routing with a dynamic Flow Reference.
+4. DataWeave routing with a single Choice Router and static Flow References.
+
+The fourth implementation is the primary deliverable. The others are comparison implementations only.
+
+Generate synthetic OpenAPI specifications containing:
+
+- 10 operations.
+- 50 operations.
+- 100 operations.
+- 500 operations.
+
+Include a mixture of static and parameterized resource paths.
+
+Measure:
+
+- Requests per second.
+- Average response latency.
+- P50 latency.
+- P95 latency.
+- P99 latency.
+- CPU utilization, where available.
+- Memory utilization, where available.
+- Application startup time, where available.
+
+Keep response payloads and business logic equivalent across implementations.
+
+Include JVM warm-up periods and repeat benchmark runs.
+
+Do not fabricate performance results. If Mule Runtime is unavailable, implement the benchmarking framework and document how to execute it locally.
+
+## 14. Documentation
+
+Create a comprehensive README covering:
+
+- Project objectives.
+- Architecture.
+- Prerequisites.
+- How to run the generator.
+- How to run the example MuleSoft application.
+- How to run automated tests.
+- How to add a new OpenAPI operation.
+- How to regenerate routing artifacts.
+- How to execute performance benchmarks.
+- How to integrate the generator into CI/CD.
+- Differences between this implementation and APIkit Router.
+- Known limitations.
+- Troubleshooting.
+
+Create additional documentation explaining the generated DataWeave algorithm and why static Flow References were selected.
+
+Document how an enterprise platform team could distribute and version this generator across multiple MuleSoft projects.
+
+## 15. Implementation Process
+
+Work through the implementation in the following phases:
+
+1. Establish the repository structure.
+2. Implement OpenAPI parsing.
+3. Implement route normalization and precedence.
+4. Implement routing metadata optimization.
+5. Implement DataWeave generation.
+6. Implement MuleSoft XML generation.
+7. Build the example MuleSoft application.
+8. Implement JavaScript unit tests.
+9. Implement MUnit and HTTP integration tests.
+10. Implement the benchmarking framework.
+11. Complete documentation.
+12. Perform a final code review and resolve identified issues.
+
+Continue through all phases rather than stopping after creating an initial proof of concept.
+
+After each phase, run the relevant available tests and correct failures before proceeding.
+
+Use official MuleSoft documentation to verify XML syntax, DataWeave syntax, HTTP Listener behavior, Flow Reference behavior, and MUnit configuration.
+
+Do not claim that MuleSoft code compiles or runs unless it has actually been verified.
+
+If Mule Runtime, Maven dependencies, or required licensing are unavailable in the execution environment, continue implementing everything that can be completed independently. Clearly document the remaining verification steps.
+
+## 16. Definition of Done
+
+The project is complete when:
+
+- A valid OpenAPI 3 JSON specification can be supplied to the generator.
+- The generator produces valid MuleSoft XML and DataWeave artifacts.
+- No external npm dependencies are required.
+- All production routing Flow References are static.
+- The generated router contains a single Choice Router.
+- Static and parameterized resource paths are supported.
+- URI parameters are extracted correctly.
+- HTTP 404 and 405 behavior is implemented.
+- The example MuleSoft application is implemented.
+- All executable JavaScript tests pass.
+- MUnit and integration tests are implemented.
+- The benchmarking framework is implemented.
+- Documentation is sufficient for another developer to adopt the project.
+
+At the end, provide a summary of implemented functionality, architectural decisions, test results, known limitations, and any functionality that could not be verified.
+
+Prioritize correctness first, runtime performance second, and maintainability throughout the implementation.
